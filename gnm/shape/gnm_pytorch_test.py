@@ -19,11 +19,13 @@ import copy
 import functools
 import itertools
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from gnm.shape import gnm_data_schema
 from gnm.shape import gnm_deformation_rig
+from gnm.shape import gnm_landmarks
 from gnm.shape import gnm_numpy
 from gnm.shape import gnm_pytorch
 from gnm.shape import gnm_test_utils
@@ -401,6 +403,10 @@ class GNMPytorchTest(parameterized.TestCase):
         pass
       elif val is None:
         pass
+      elif key == 'deformation_rig' and isinstance(
+          val, gnm_deformation_rig.DeformationRig
+      ):
+        self.assertIsInstance(val.skinning_weights, np.ndarray)
       else:
         self.fail(f'Unexpected type {type(val)} for key {key}')
 
@@ -957,6 +963,293 @@ class GNMPytorchDeformationRigApplyTest(absltest.TestCase):
     self.assertIsNotNone(gnm.deformation_rig)
     self.assertEqual(gnm.deformation_rig.skinning_weights.dtype, torch.float32)
     self.assertEqual(gnm.get_buffer('skinning_weights').dtype, torch.float32)
+
+
+class GNMPytorchSkeletalPCAMappingTest(absltest.TestCase):
+  """Tests PyTorch buffer handling of optional `skeletal_pca_mapping`."""
+
+  def test_registered_as_non_persistent_buffer_and_converted_by_double(self):
+    expected_mapping = np.array([[1.5, -0.5], [0.25, 2.0]], dtype=np.float32)
+    gnm = _PlaceholderPyTorchGNM.from_placeholder(
+        major_version=gnm_pytorch.GNMMajorVersion(
+            _MAINTAINED_MAJOR_GNM_VERSIONS[-1].removeprefix('v')
+        ),
+        vertex_identity_basis=np.zeros((3, 1, 3), dtype=np.float32),
+        joint_identity_basis=np.zeros((3, 1, 3), dtype=np.float32),
+        identity_names=['id0', 'id1', 'id2'],
+        skeletal_pca_mapping=expected_mapping,
+    )
+
+    buffers = dict(gnm.named_buffers(recurse=False))
+    self.assertIn('skeletal_pca_mapping', buffers)
+    self.assertNotIn('skeletal_pca_mapping', gnm.state_dict())
+    mapping = gnm.skeletal_pca_mapping
+    self.assertIsNotNone(mapping)
+    self.assertIs(gnm.get_buffer('skeletal_pca_mapping'), mapping)
+    self.assertEqual(mapping.dtype, torch.float32)
+
+    self.assertIs(gnm.double(), gnm)
+    mapping_double = gnm.skeletal_pca_mapping
+    self.assertIsNotNone(mapping_double)
+    self.assertEqual(mapping_double.dtype, torch.float64)
+    self.assertEqual(
+        gnm.get_buffer('skeletal_pca_mapping').dtype, torch.float64
+    )
+    np.testing.assert_allclose(
+        mapping_double.detach().cpu().numpy(),
+        expected_mapping.astype(np.float64),
+        rtol=0.0,
+        atol=1e-6,
+    )
+
+    self.assertIs(gnm.float(), gnm)
+    mapping_float = gnm.skeletal_pca_mapping
+    self.assertIsNotNone(mapping_float)
+    self.assertEqual(mapping_float.dtype, torch.float32)
+
+  def test_double_without_mapping_omits_buffer_and_converts_model(self):
+    gnm = _PlaceholderPyTorchGNM.from_placeholder(
+        major_version=gnm_pytorch.GNMMajorVersion(
+            _MAINTAINED_MAJOR_GNM_VERSIONS[-1].removeprefix('v')
+        )
+    )
+    self.assertIsNone(gnm.skeletal_pca_mapping)
+    self.assertNotIn(
+        'skeletal_pca_mapping', dict(gnm.named_buffers(recurse=False))
+    )
+
+    self.assertIs(gnm.double(), gnm)
+    self.assertIsNone(gnm.skeletal_pca_mapping)
+    self.assertEqual(
+        gnm.get_buffer('template_vertex_positions').dtype, torch.float64
+    )
+    self.assertEqual(gnm().dtype, torch.float64)
+
+
+class GNMPytorchOptionalPoseCorrectivesTest(absltest.TestCase):
+  """Tests PyTorch conversions when `pose_correctives_regressor` is `None`."""
+
+  def test_double_and_float_without_regressor_convert_model_and_keep_none(self):
+    gnm = _make_placeholder_pytorch_gnm(with_helper_rig=False)
+    data_without_regressor = gnm.to_numpy_data_dict()
+    del data_without_regressor['pose_correctives_regressor']
+    gnm_without = _PlaceholderPyTorchGNM._from_model_data(  # pylint: disable=protected-access
+        data_without_regressor
+    )
+
+    self.assertIsNone(gnm_without.pose_correctives_regressor)
+    self.assertNotIn(
+        'pose_correctives_regressor',
+        dict(gnm_without.named_buffers(recurse=False)),
+    )
+
+    identity_float32, rotations_float32, translation_float32 = (
+        _sample_pose_inputs(torch.float32)
+    )
+    vertices_float32 = gnm_without(
+        identity=identity_float32,
+        rotations=rotations_float32,
+        translation=translation_float32,
+    )
+    self.assertEqual(vertices_float32.dtype, torch.float32)
+
+    self.assertIs(gnm_without.double(), gnm_without)
+    self.assertIsNone(gnm_without.pose_correctives_regressor)
+    self.assertEqual(
+        gnm_without.get_buffer('template_vertex_positions').dtype,
+        torch.float64,
+    )
+
+    identity_float64, rotations_float64, translation_float64 = (
+        _sample_pose_inputs(torch.float64)
+    )
+    vertices_float64 = gnm_without(
+        identity=identity_float64,
+        rotations=rotations_float64,
+        translation=translation_float64,
+    )
+    self.assertEqual(vertices_float64.dtype, torch.float64)
+    np.testing.assert_allclose(
+        vertices_float64.detach().cpu().numpy(),
+        vertices_float32.detach().cpu().numpy(),
+        rtol=0.0,
+        atol=1e-5,
+    )
+    correctives_float64 = gnm_without.compute_pose_correctives(
+        rotations_float64
+    )
+    self.assertEqual(correctives_float64.dtype, torch.float64)
+    np.testing.assert_array_equal(
+        correctives_float64.detach().cpu().numpy(),
+        np.zeros((gnm_without.num_vertices, 3), dtype=np.float64),
+    )
+
+    self.assertIs(gnm_without.float(), gnm_without)
+    self.assertIsNone(gnm_without.pose_correctives_regressor)
+    self.assertEqual(
+        gnm_without.get_buffer('template_vertex_positions').dtype,
+        torch.float32,
+    )
+
+
+class GNMPytorchDevicePlacementTest(parameterized.TestCase):
+  """Tests PyTorch non-CPU device placement without requiring a GPU."""
+
+  @parameterized.named_parameters(
+      dict(testcase_name='without_rig', with_helper_rig=False),
+      dict(testcase_name='with_helper_rig', with_helper_rig=True),
+  )
+  def test_posing_preserves_meta_device(self, with_helper_rig: bool):
+    gnm = _make_placeholder_pytorch_gnm(with_helper_rig=with_helper_rig).to(
+        'meta'
+    )
+    vertices_default = gnm()
+    self.assertEqual(vertices_default.device.type, 'meta')
+    self.assertEqual(tuple(vertices_default.shape), (5, 3))
+
+    identity = torch.empty((2, 1), dtype=torch.float32, device='meta')
+    rotations = torch.empty((2, 3, 3), dtype=torch.float32, device='meta')
+    translation = torch.empty((2, 3), dtype=torch.float32, device='meta')
+    vertices = gnm(
+        identity=identity, rotations=rotations, translation=translation
+    )
+    self.assertEqual(vertices.device.type, 'meta')
+    self.assertEqual(tuple(vertices.shape), (2, 5, 3))
+
+    transforms = gnm.get_posed_joint_transforms(
+        identity=identity, rotations=rotations, translation=translation
+    )
+    self.assertEqual(transforms.device.type, 'meta')
+    self.assertEqual(tuple(transforms.shape), (2, 3, 4, 4))
+
+  def test_vertices_and_landmarks_keeps_cache_on_dtype_change(self):
+    landmark_config = gnm_landmarks.LandmarksConfiguration(
+        indices=np.array([[0, 1, 2], [2, 3, 4]], dtype=np.int32),
+        weights=np.array(
+            [[0.5, 0.25, 0.25], [0.2, 0.3, 0.5]], dtype=np.float32
+        ),
+    )
+    landmarks_type = gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68
+    with mock.patch.object(
+        gnm_landmarks,
+        'load_landmarks',
+        autospec=True,
+        return_value=landmark_config,
+    ) as mock_load_landmarks:
+      gnm = _make_placeholder_pytorch_gnm(with_helper_rig=False)
+      vertices_cpu, landmarks_cpu = gnm.vertices_and_landmarks(landmarks_type)
+      self.assertEqual(mock_load_landmarks.call_count, 1)
+      self.assertEqual(vertices_cpu.device.type, 'cpu')
+      self.assertEqual(landmarks_cpu.device.type, 'cpu')
+      self.assertEqual(landmarks_cpu.dtype, torch.float32)
+
+      gnm.to(dtype=torch.float64)
+      vertices_float64, landmarks_float64 = gnm.vertices_and_landmarks(
+          landmarks_type
+      )
+      self.assertEqual(mock_load_landmarks.call_count, 1)
+      self.assertEqual(vertices_float64.dtype, torch.float64)
+      self.assertEqual(landmarks_float64.dtype, torch.float64)
+      self.assertEqual(landmarks_float64.device.type, 'cpu')
+      np.testing.assert_allclose(
+          landmarks_float64.detach().cpu().numpy(),
+          landmarks_cpu.detach().cpu().numpy(),
+          rtol=0.0,
+          atol=1e-6,
+      )
+
+  def test_vertices_and_landmarks_reloads_cache_on_device_move(self):
+    landmark_config = gnm_landmarks.LandmarksConfiguration(
+        indices=np.array([[0, 1, 2], [2, 3, 4]], dtype=np.int32),
+        weights=np.array(
+            [[0.5, 0.25, 0.25], [0.2, 0.3, 0.5]], dtype=np.float32
+        ),
+    )
+    landmarks_type = gnm_landmarks.GNMLandmarksType.HEAD_SPARSE_68
+    with mock.patch.object(
+        gnm_landmarks,
+        'load_landmarks',
+        autospec=True,
+        return_value=landmark_config,
+    ) as mock_load_landmarks:
+      gnm = _make_placeholder_pytorch_gnm(with_helper_rig=False)
+      gnm.vertices_and_landmarks(landmarks_type)
+      self.assertEqual(mock_load_landmarks.call_count, 1)
+
+      gnm.to('meta')
+      identity = torch.empty((2, 1), dtype=torch.float32, device='meta')
+      expression = torch.empty((2, 1), dtype=torch.float32, device='meta')
+      rotations = torch.empty((2, 3, 3), dtype=torch.float32, device='meta')
+      translation = torch.empty((2, 3), dtype=torch.float32, device='meta')
+      vertices_meta, landmarks_meta = gnm.vertices_and_landmarks(
+          landmarks_type,
+          identity=identity,
+          expression=expression,
+          rotations=rotations,
+          translation=translation,
+      )
+      self.assertEqual(mock_load_landmarks.call_count, 2)
+      self.assertEqual(vertices_meta.device.type, 'meta')
+      self.assertEqual(tuple(vertices_meta.shape), (2, 5, 3))
+      self.assertEqual(landmarks_meta.device.type, 'meta')
+      self.assertEqual(landmarks_meta.dtype, torch.float32)
+      self.assertEqual(tuple(landmarks_meta.shape), (2, 2, 3))
+
+      _, landmarks_cached = gnm.vertices_and_landmarks(landmarks_type)
+      self.assertEqual(mock_load_landmarks.call_count, 2)
+      self.assertEqual(landmarks_cached.device.type, 'meta')
+      self.assertEqual(tuple(landmarks_cached.shape), (2, 3))
+
+  @parameterized.product(
+      with_helper_rig=(False, True),
+      keep_vertices_kind=('list', 'numpy', 'cpu_tensor'),
+  )
+  def test_prune_vertices_preserves_meta_device(
+      self, with_helper_rig: bool, keep_vertices_kind: str
+  ):
+    gnm = _make_placeholder_pytorch_gnm(with_helper_rig=with_helper_rig).to(
+        'meta'
+    )
+    if keep_vertices_kind == 'list':
+      keep_vertices: Any = [0, 2, 4]
+    elif keep_vertices_kind == 'numpy':
+      keep_vertices = np.array([0, 2, 4], dtype=np.int32)
+    else:
+      keep_vertices = torch.tensor([0, 2, 4], dtype=torch.int64)
+
+    original_where = torch.where
+
+    def _meta_where(condition: torch.Tensor, *args: Any) -> Any:
+      if args:
+        return original_where(condition, *args)
+      self.assertEqual(condition.device.type, 'meta')
+      return (torch.empty((1,), dtype=torch.int64, device=condition.device),)
+
+    # Only 1-arg `torch.where(mask)` has a data-dependent shape unsupported on
+    # `meta`; stub it so the rest of `prune_vertices` runs end-to-end.
+    with mock.patch.object(
+        torch, 'where', autospec=True, side_effect=_meta_where
+    ) as mock_where:
+      gnm.prune_vertices(keep_vertices)
+
+    self.assertEqual(mock_where.call_count, 2)
+    self.assertEqual(gnm.template_vertex_positions.device.type, 'meta')
+    self.assertEqual(tuple(gnm.template_vertex_positions.shape), (3, 3))
+    self.assertEqual(gnm.skinning_weights.device.type, 'meta')
+    self.assertEqual(gnm.quads.device.type, 'meta')
+    self.assertEqual(gnm.quads.dtype, torch.int32)
+    self.assertEqual(gnm.triangles.device.type, 'meta')
+    self.assertEqual(gnm.triangles.dtype, torch.int32)
+    regressor = gnm.pose_correctives_regressor
+    self.assertIsNotNone(regressor)
+    self.assertEqual(regressor.device.type, 'meta')
+    if with_helper_rig:
+      rig = gnm.deformation_rig
+      self.assertIsNotNone(rig)
+      self.assertEqual(rig.skinning_weights.device.type, 'meta')
+    vertices = gnm()
+    self.assertEqual(vertices.device.type, 'meta')
+    self.assertEqual(tuple(vertices.shape), (3, 3))
 
 
 if __name__ == '__main__':

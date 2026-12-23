@@ -26,6 +26,7 @@ import time
 from absl.testing import absltest
 from absl.testing import parameterized
 from gnm.shape import gnm_data_schema
+from gnm.shape import gnm_deformation_rig
 from gnm.shape import gnm_numpy
 from gnm.shape import gnm_test_utils
 from gnm.shape import gnm_udim
@@ -36,15 +37,16 @@ from scipy.spatial import transform as transform_module
 import trimesh
 from trimesh import transformations
 
-_GEOMETRY_ONLY_VARIANTS = frozenset([
+# Shards must enumerate the same variant for each parameterized test index.
+_GEOMETRY_ONLY_VARIANTS = (
     gnm_numpy.GNMVariant.HEAD,
-])
+)
 
 # The UDIM tile assignment must hold on every variant, not only on the ones
 # the rest of this file exercises, so the UDIM tests also cover these.
-_UDIM_ONLY_VARIANTS = frozenset([
-])
-_ALL_SUPPORTED_VARIANTS = _GEOMETRY_ONLY_VARIANTS | _UDIM_ONLY_VARIANTS
+_UDIM_ONLY_VARIANTS = (
+)
+_ALL_SUPPORTED_VARIANTS = _GEOMETRY_ONLY_VARIANTS + _UDIM_ONLY_VARIANTS
 
 _Rotation = transform_module.Rotation
 
@@ -88,6 +90,16 @@ def get_pose_correctives_test_cases(gnm_np: gnm_numpy.GNM):
   no_correctives = np.zeros([gnm_np.num_vertices, 3])
 
   rotation_matrices = _Rotation.from_rotvec(rotations).as_matrix()
+  if (
+      gnm_np.rotation_frame
+      is gnm_data_schema.JointRotationFrame.BONE_ALIGNED
+  ):
+    orientations = np.asarray(
+        gnm_np.bone_aligned_template_joint_orientations, dtype=np.float64
+    )
+    rotation_matrices = (
+        orientations @ rotation_matrices @ np.swapaxes(orientations, -1, -2)
+    )
 
   test_cases = [{
       'pose_correctives_regressor': None,
@@ -123,21 +135,6 @@ def get_group_subsets_test_cases():
   for version in _MAINTAINED_MAJOR_GNM_VERSIONS:
     for group in ['skin', 'right_eye', 'lower_teeth_and_gums']:
       cases.append(dict(version=version, variant='head', group_name=group))
-  return cases
-
-
-def get_eye_test_cases():
-  cases = []
-  for version in _MAINTAINED_MAJOR_GNM_VERSIONS:
-    for variant in ['head', 'body']:
-      if variant == 'head':
-        joints = ['left_eye', 'right_eye']
-      elif variant == 'body':
-        joints = ['L_Eye', 'R_Eye']
-      else:
-        continue
-      for joint in joints:
-        cases.append(dict(version=version, variant=variant, joint_name=joint))
   return cases
 
 
@@ -224,6 +221,16 @@ class GNMNumpyTest(parameterized.TestCase):
 
     # Build a matching rotation matrix to the one GNM should be using.
     r_matrix = transformations.rotation_matrix(angle, direction)
+    if (
+        gnm_np.rotation_frame
+        is gnm_data_schema.JointRotationFrame.BONE_ALIGNED
+    ):
+      root_orientation = np.asarray(
+          gnm_np.bone_aligned_template_joint_orientations[0], dtype=np.float64
+      )
+      r_matrix[:3, :3] = (
+          root_orientation @ r_matrix[:3, :3] @ root_orientation.T
+      )
 
     # Determine location of the root joint.
     root_joint = gnm_np.joint_positions_bind_pose(kwargs['identity'])[0]
@@ -843,8 +850,13 @@ class GNMNumpyTest(parameterized.TestCase):
 
       pose_correctives = gnm.compute_pose_correctives(case['rotations'])
 
+      # The float32 frame conversion and sum over all joint rotations can
+      # accumulate several rounding errors relative to the float64 reference.
       np.testing.assert_allclose(
-          pose_correctives, case['expected_pose_correctives'], atol=1e-6
+          pose_correctives,
+          case['expected_pose_correctives'],
+          rtol=1e-5,
+          atol=1e-6,
       )
 
   @parameterized.product(
@@ -1066,6 +1078,10 @@ class GNMNumpyTest(parameterized.TestCase):
         pass
       elif val is None:
         pass
+      elif key == 'deformation_rig' and isinstance(
+          val, gnm_deformation_rig.DeformationRig
+      ):
+        self.assertIsInstance(val.skinning_weights, np.ndarray)
       else:
         self.fail(f'Unexpected type {type(val)} for key {key}')
 
